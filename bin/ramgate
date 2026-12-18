@@ -1,0 +1,37 @@
+#!/bin/sh
+# ramgate [-m MiB] [-w secs] -- cmd...
+# Shared RAM gate for every agent on this 16 GB box: launches queue on one lock, wait until
+# MemAvailable >= MiB, then cmd runs in its own systemd scope with a raised oom_score_adj so the
+# OOM killers (systemd-oomd, kernel) take it instead of herdr/omp. Exit 75 = gave up waiting.
+need=${RAMGATE_MIB:-2048} maxwait=${RAMGATE_MAX_WAIT:-1800} settle=${RAMGATE_SETTLE:-20}
+while getopts m:w: o; do
+  case $o in m) need=$OPTARG ;; w) maxwait=$OPTARG ;; *) exit 2 ;; esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || { echo "usage: ramgate [-m MiB] [-w secs] -- cmd..." >&2; exit 2; }
+# Session turned it off with omp's /ramgate off: run ungated.
+[ -n "$PI_SESSION_ID" ] && [ -e "$HOME/.local/state/ramgate/off/$PI_SESSION_ID" ] && exec "$@"
+
+avail() { awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo; }
+start=$(date +%s)
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ramgate.lock"
+flock -w "$maxwait" 9 || { echo "ramgate: still queued behind other jobs after ${maxwait}s" >&2; exit 75; }
+while [ "$(avail)" -lt "$need" ]; do
+  if [ $(($(date +%s) - start)) -ge "$maxwait" ]; then
+    echo "ramgate: only $(avail) MiB free after ${maxwait}s (need $need); not starting" >&2
+    exit 75
+  fi
+  echo "ramgate: $(avail) MiB free < $need MiB, waiting for other jobs..." >&2
+  sleep 15
+done
+
+echo 500 >/proc/self/oom_score_adj 2>/dev/null
+systemd-run --user --scope --quiet true 2>/dev/null && set -- systemd-run --user --scope --quiet --collect -- "$@"
+"$@" 9>&- &
+pid=$!
+trap 'kill $pid 2>/dev/null' INT TERM HUP
+# Hold the lock until the job has had time to allocate, so the next waiter measures real usage.
+i=0
+while [ $i -lt "$settle" ] && kill -0 $pid 2>/dev/null; do sleep 1; i=$((i + 1)); done
+exec 9>&-
+wait $pid

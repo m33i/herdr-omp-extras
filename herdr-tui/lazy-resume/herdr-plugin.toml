@@ -1,0 +1,17 @@
+id = "local.lazy-resume"
+name = "Lazy agent resume"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Resume saved agent sessions only when their tab is focused (needs session.resume_agents_on_restore = false)"
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["sh", "resume.sh"]
+
+[[events]]
+on = "tab.focused"
+command = ["sh", "resume.sh"]
+
+[[events]]
+on = "workspace.focused"
+command = ["sh", "resume.sh"]
