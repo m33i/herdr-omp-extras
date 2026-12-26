@@ -1,13 +1,14 @@
 // Quota left for the active model's provider, as bars in omp's status line:
 // 5h ███████░ 89% 3h6m · 7d ░░░░░░░░ 1% 1d16h
-// Data comes from `omp usage --json` (omp's own usage reports), so no credentials are touched here.
-import { execFile } from "node:child_process";
+// Data comes from omp's own usage reports, read in-process: every session shares omp's cache, and the
+// bars follow the account this session uses when a provider has several.
 
 const REFRESH_MS = 60_000;
 const BAR = 8;
 
-type Limit = { window?: { durationMs?: number; label?: string; resetsAt?: number }; amount?: { remainingFraction?: number } };
-type Report = { provider: string; limits?: Limit[] };
+type Account = { credentialId?: number; accountId?: string; orgId?: string; email?: string };
+type Limit = { scope?: { modelId?: string; tier?: string }; window?: { durationMs?: number; label?: string; resetsAt?: number }; amount?: { remainingFraction?: number } };
+type Report = { provider: string; limits?: Limit[]; metadata?: Account & { credentialIds?: number[] } };
 
 function label(l: Limit): string {
     const h = (l.window?.durationMs ?? 0) / 3_600_000;
@@ -29,7 +30,8 @@ function until(ms: number): string {
 
 export function render(report: Report | undefined, now = Date.now()): string {
     return (report?.limits ?? [])
-        .filter(l => typeof l.amount?.remainingFraction === "number")
+        // A window limited to one model or tier would repeat the label of the account-wide one.
+        .filter(l => typeof l.amount?.remainingFraction === "number" && !l.scope?.modelId && !l.scope?.tier)
         .map(l => {
             const left = Math.min(1, Math.max(0, l.amount!.remainingFraction!));
             const filled = Math.round(left * BAR);
@@ -39,15 +41,20 @@ export function render(report: Report | undefined, now = Date.now()): string {
         .join(" · ");
 }
 
-function fetchReports(): Promise<Report[]> {
-    return new Promise(resolve => {
-        execFile(process.execPath, ["usage", "--json"], { timeout: 20_000 }, (err, stdout) => {
-            try { resolve(err ? [] : JSON.parse(stdout).reports ?? []); } catch { resolve([]); }
-        });
-    });
+/** Whether `report` is for `account`: by credential when omp knows it, else by every id the account has. */
+function isFor(report: Report, account: Account): boolean {
+    const meta = report.metadata ?? {};
+    if (account.credentialId !== undefined) return (meta.credentialIds ?? [meta.credentialId]).includes(account.credentialId);
+    const ids = (["accountId", "orgId", "email"] as const).filter(k => account[k]);
+    return ids.length > 0 && ids.every(k => meta[k]?.toLowerCase() === account[k]!.toLowerCase());
 }
 
-type Ctx = { mode?: string; agent?: { kind?: string }; ui?: { setStatus?: (key: string, text?: string) => void }; models?: { current?: () => { provider?: string } | undefined }; model?: { provider?: string } };
+type Auth = {
+    usage?: { reports?: (o: { background: boolean }) => Promise<Report[] | null> };
+    oauth?: { identity?: (provider: string, sessionId?: string) => Account | undefined };
+    sessions?: { sticky?: (provider: string, sessionId?: string) => Account | undefined };
+};
+type Ctx = { modelRegistry?: { authStorage?: Auth }; sessionManager?: { getSessionId?: () => string }; mode?: string; agent?: { kind?: string }; ui?: { setStatus?: (key: string, text?: string) => void }; models?: { current?: () => { provider?: string } | undefined }; model?: { provider?: string } };
 type Api = { on: (event: string, handler: (event: unknown, ctx: Ctx) => unknown) => void };
 
 export default function quotaBars(pi: Api) {
@@ -57,11 +64,16 @@ export default function quotaBars(pi: Api) {
 
     const paint = () => {
         const provider = ctx?.models?.current?.()?.provider ?? ctx?.model?.provider;
-        const text = render(reports.find(r => r.provider === provider));
+        const auth = ctx?.modelRegistry?.authStorage;
+        const session = ctx?.sessionManager?.getSessionId?.();
+        const account = provider ? (auth?.oauth?.identity?.(provider, session) ?? auth?.sessions?.sticky?.(provider, session)) : undefined;
+        const own = reports.filter(r => r.provider === provider);
+        // Several accounts and none known to be active: show nothing rather than another account's quota.
+        const text = render(account ? own.find(r => isFor(r, account)) : own.length === 1 ? own[0] : undefined);
         ctx?.ui?.setStatus?.("usage", text || undefined);
     };
     const refresh = async () => {
-        try { reports = await fetchReports(); paint(); } catch { /* status line only: never break the session */ }
+        try { reports = (await ctx?.modelRegistry?.authStorage?.usage?.reports?.({ background: true })) ?? reports; paint(); } catch { /* status line only: never break the session */ }
     };
 
     pi.on("session_start", (_e, c) => {
